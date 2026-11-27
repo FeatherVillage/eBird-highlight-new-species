@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBird 未见鸟种高亮
 // @namespace    http://tampermonkey.net/
-// @version      3.1.1
+// @version      3.1.3
 // @description  按（地区）生涯清单高亮 eBird / 媒体库里未记录过的鸟种；Escapee、未识别、杂交不参与
 // @match        https://ebird.org/*
 // @match        https://macaulaylibrary.org/*
@@ -23,6 +23,7 @@
     const ENDEMIC_HIGHLIGHT_COLOR = '#C0262E';    // 单国特有种（任何场景不变）
     const MEDIA_HIGHLIGHT_COLOR = '#FFD52E';      // 打开媒体时，非特有种改用亮黄色
     const NONENDEMIC_HIGHLIGHT_COLOR = HIGHLIGHT_COLOR;
+    const SEEN_ENDEMIC_COLOR = '#36824B';         // 已经见过的特有种
 
     const HIGHLIGHT_ENDEMIC = true;
     const ENABLE_PARTIAL_MATCH = true;
@@ -87,6 +88,7 @@
         "中华雀鹛": "CN",
         "棕头雀鹛": "CN",
         "西域山鹛": "CN",
+        "云南鸦雀": "CN",
         "三趾鸦雀": "CN",
         "白眶鸦雀": "CN",
         "暗色鸦雀": "CN",
@@ -3351,8 +3353,20 @@
 }
 
 [data-ebird-unseen] svg text,
-[data-ebird-unseen] svg tspan {
+[data-ebird-unseen] svg tspan,
+[data-ebird-seen-endemic] svg text,
+[data-ebird-seen-endemic] svg tspan {
   fill: var(--ebird-highlight, #ff2d55) !important;
+}
+
+/* 已见过的特有种：绿色，不带星号 */
+[data-ebird-seen-endemic],
+[data-ebird-seen-endemic] *,
+[data-ebird-seen-endemic] a,
+[data-ebird-seen-endemic] a:link,
+[data-ebird-seen-endemic] a:visited {
+  color: var(--ebird-highlight, #36824B) !important;
+  -webkit-text-fill-color: var(--ebird-highlight, #36824B) !important;
 }
 `;
         (document.head || document.documentElement).appendChild(style);
@@ -3414,9 +3428,22 @@
         }
     }
 
+    // 查特有种国家代码（表里可能是主名，页面文字可能带括注写法）
+    function endemicTitle(countryCode) {
+        return 'Endemic (' + String(countryCode).split(',').map(s => s.trim()).filter(Boolean).join(' + ') + ')';
+    }
+
+    function endemicCodeFor(name) {
+        if (!name) return null;
+        if (ENDEMIC[name]) return ENDEMIC[name];
+        const bare = stripParenthetical(name);
+        if (bare && bare !== name && ENDEMIC[bare]) return ENDEMIC[bare];
+        return null;
+    }
+
     // 标记该用的颜色：特有种最优先，其次是“打开媒体”的亮黄，其余用普通色
     function highlightColorFor(el, cleanName) {
-        if (ENDEMIC[cleanName] && HIGHLIGHT_ENDEMIC) return ENDEMIC_HIGHLIGHT_COLOR;
+        if (endemicCodeFor(cleanName) && HIGHLIGHT_ENDEMIC) return ENDEMIC_HIGHLIGHT_COLOR;
         // 打开媒体时背景往往是深色，普通高亮换成亮黄色
         if (isMediaViewerContext(el)) return MEDIA_HIGHLIGHT_COLOR;
         return NONENDEMIC_HIGHLIGHT_COLOR;
@@ -3429,7 +3456,7 @@
 
         ensureHighlightCSS();
 
-        const countryCode = ENDEMIC[cleanName];
+        const countryCode = endemicCodeFor(cleanName);
         const isEndemic = !!countryCode;
         const color = highlightColorFor(el, cleanName);
 
@@ -3439,7 +3466,7 @@
         el.setAttribute('data-ebird-color', color);
 
         if (isEndemic && HIGHLIGHT_ENDEMIC) {
-            const title = `Endemic (${countryCode})`;
+            const title = endemicTitle(countryCode);
             if (!el.title) el.title = title;
             else if (!el.title.includes(title)) el.title += ` | ${title}`;
         }
@@ -3475,6 +3502,41 @@
         if (star) {
             if (star.parentNode) star.parentNode.removeChild(star);
             starNodes.delete(el);
+        }
+    }
+
+    // 已经见过的特有种：绿色、不加星号，但保留 Endemic (XX) 说明
+    function markSeenEndemic(el, cleanName, countryCode) {
+        if (!cleanName || !KNOWN_NAMES.has(cleanName)) return;
+
+        ensureHighlightCSS();
+
+        el.setAttribute('data-ebird-seen-endemic', '1');
+        el.setAttribute('data-ebird-name', cleanName);
+        el.setAttribute('data-ebird-color', SEEN_ENDEMIC_COLOR);
+
+        if (countryCode && HIGHLIGHT_ENDEMIC) {
+            const title = endemicTitle(countryCode);
+            if (!el.title) el.title = title;
+            else if (!el.title.includes(title)) el.title += ` | ${title}`;
+        }
+
+        el.style.setProperty('--ebird-highlight', SEEN_ENDEMIC_COLOR);
+    }
+
+    function unmarkSeenEndemic(el) {
+        if (!el || el.nodeType !== 1) return;
+
+        el.removeAttribute('data-ebird-seen-endemic');
+        el.removeAttribute('data-ebird-name');
+        el.removeAttribute('data-ebird-color');
+        el.style.removeProperty('--ebird-highlight');
+
+        const title = el.getAttribute('title');
+        if (title && title.includes('Endemic (')) {
+            const rest = title.split(' | ').filter(part => !/^Endemic \(/.test(part)).join(' | ');
+            if (rest) el.setAttribute('title', rest);
+            else el.removeAttribute('title');
         }
     }
 
@@ -3519,11 +3581,33 @@
 
         const name = resolveKnownName(rawName);
 
-        // 不是鸟名 / 未识别·杂交 / 已见：都不该带标记
-        if (!name || isNonSpeciesTaxon(name) || isSeenSpecies(name, seenBirds)) {
+        // 不是鸟名 / 未识别·杂交：任何标记都不该有
+        if (!name || isNonSpeciesTaxon(name)) {
             if (el.hasAttribute('data-ebird-unseen')) unmarkUnseen(el);
+            if (el.hasAttribute('data-ebird-seen-endemic')) unmarkSeenEndemic(el);
             return;
         }
+
+        // 已见过：只有“已见过的特有种”上绿色，其余已见种不带标记
+        if (isSeenSpecies(name, seenBirds)) {
+            if (el.hasAttribute('data-ebird-unseen')) unmarkUnseen(el);
+
+            if (endemicCodeFor(name) && HIGHLIGHT_ENDEMIC) {
+                if (el.getAttribute('data-ebird-seen-endemic') === '1'
+                    && el.getAttribute('data-ebird-name') === name
+                    && el.getAttribute('data-ebird-color') === SEEN_ENDEMIC_COLOR) {
+                    return;
+                }
+                unmarkSeenEndemic(el);
+                markSeenEndemic(el, name, endemicCodeFor(name));
+            } else if (el.hasAttribute('data-ebird-seen-endemic')) {
+                unmarkSeenEndemic(el);
+            }
+            return;
+        }
+
+        // 未见：先把绿色撤掉，再按原规则标橙/红
+        if (el.hasAttribute('data-ebird-seen-endemic')) unmarkSeenEndemic(el);
 
         // 状态已经完全一致（名字和颜色都对）就什么都不做，避免无意义地重写 DOM
         if (el.getAttribute('data-ebird-unseen') === '1'
@@ -3538,7 +3622,7 @@
 
     // 每轮识别前先复核所有已标记元素，让过期标记自动消失
     function revalidateMarks(seenBirds) {
-        document.querySelectorAll('[data-ebird-unseen]').forEach(el => {
+        document.querySelectorAll('[data-ebird-unseen], [data-ebird-seen-endemic]').forEach(el => {
             applyElementState(el, extractCleanName(el.textContent || ''), seenBirds);
         });
     }
